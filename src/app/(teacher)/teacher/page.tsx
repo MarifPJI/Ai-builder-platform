@@ -8,6 +8,9 @@ import { listClasses, type ClassSummary } from '@/lib/domain/class-service';
 import { listPublished, type Material } from '@/lib/domain/material-service';
 import { getSchoolName } from '@/lib/domain/school-service';
 import { listSessionsWithStatus, type SessionWithStatus } from '@/lib/domain/session-service';
+import { getTeacherRanking } from '@/lib/domain/teacher-ranking-service';
+
+import { RankingCard, type RankingView } from './RankingCard';
 
 /**
  * T01 Dashboard Guru (`/teacher`) — Server Component murni.
@@ -37,12 +40,19 @@ export default async function TeacherDashboardPage() {
   const claims = await requireSession({ requireRole: 'teacher' });
 
   // Nama sekolah diambil paralel dengan data lain (sebelumnya berurutan).
-  const [schoolRes, classesRes, sessionsRes, materialsRes] = await Promise.allSettled([
+  const [schoolRes, classesRes, sessionsRes, materialsRes, rankingRes] = await Promise.allSettled([
     getSchoolName(claims, claims.schoolId!),
     listClasses(claims),
     listSessionsWithStatus(claims),
     listPublished(claims),
+    getTeacherRanking(claims),
   ]);
+
+  if (rankingRes.status === 'rejected') {
+    // Mis. migrasi 0023 belum dijalankan — dashboard tetap tampil tanpa peringkat.
+    console.error('[teacher] getTeacherRanking gagal:', rankingRes.reason);
+  }
+  const ranking: RankingView | null = settled(rankingRes, null);
 
   const schoolName = settled(schoolRes, null) ?? 'Sekolah Anda';
   const classes: ClassSummary[] = settled(classesRes, []);
@@ -149,6 +159,10 @@ export default async function TeacherDashboardPage() {
             )}
           </CardBody>
         </Card>
+      </div>
+
+      <div className="mt-6">
+        <RankingCard ranking={ranking} />
       </div>
     </AppShell>
   );

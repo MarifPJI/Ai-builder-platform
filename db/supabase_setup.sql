@@ -1,7 +1,7 @@
 -- =============================================================================
 -- AI Builder LMS — SETUP DATABASE SUPABASE (satu berkas, final state)
 -- =============================================================================
--- Gabungan migrasi db/migrations/0001–0021 dalam bentuk akhir, siap dijalankan
+-- Gabungan migrasi db/migrations/0001–0023 dalam bentuk akhir, siap dijalankan
 -- di Supabase Dashboard > SQL Editor > New query > paste > Run.
 --
 -- SEBELUM RUN: ganti password app_runtime di LANGKAH 1 (cari GANTI_PASSWORD_INI).
@@ -754,6 +754,63 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM anon, authenticated;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES    FROM anon, authenticated;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon, authenticated;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM anon, authenticated;
+
+-- =============================================================================
+-- LANGKAH 7 — Fungsi peringkat progres untuk dashboard Guru (0023)
+-- SECURITY DEFINER; hanya agregat non-sensitif; EXECUTE hanya untuk app_runtime.
+-- =============================================================================
+DROP FUNCTION IF EXISTS public.teacher_progress_ranking();
+CREATE FUNCTION public.teacher_progress_ranking()
+RETURNS TABLE (
+    school_name       text,
+    lessons_per_class integer[],
+    class_count       integer,
+    student_count     integer,
+    is_own            boolean
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+  prev_role text := current_setting('app.current_user_role', true);
+BEGIN
+  PERFORM set_config('app.current_user_role', 'admin', true);
+
+  RETURN QUERY
+  SELECT
+    s.name::text,
+    COALESCE(
+      (SELECT array_agg(x.completed ORDER BY x.completed DESC)
+         FROM (
+           SELECT (
+             SELECT count(DISTINCT se.material_id)
+               FROM public.class_sessions se
+               JOIN public.materials m
+                 ON m.id = se.material_id AND m.publish_status = 'published'
+              WHERE se.class_id = c.id
+                AND se.session_kind IN ('full', 'final')
+                AND EXISTS (SELECT 1 FROM public.session_attendance a WHERE a.session_id = se.id)
+           )::int AS completed
+             FROM public.classes c
+            WHERE c.school_id = s.school_id
+         ) x),
+      '{}'::integer[]
+    ),
+    (SELECT count(*) FROM public.classes c WHERE c.school_id = s.school_id)::int,
+    (SELECT count(*) FROM public.class_students cs WHERE cs.school_id = s.school_id)::int,
+    (s.school_id::text = current_setting('app.current_school_id', true)) IS TRUE
+  FROM public.schools s
+  ORDER BY s.name;
+
+  -- Kembalikan konteks peran pemanggil (mis. 'teacher') untuk sisa transaksi.
+  PERFORM set_config('app.current_user_role', COALESCE(prev_role, ''), true);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.teacher_progress_ranking() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.teacher_progress_ranking() FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.teacher_progress_ranking() TO app_runtime;
 
 COMMIT;
 

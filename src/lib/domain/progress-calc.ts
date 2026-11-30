@@ -51,6 +51,70 @@ export function schoolProgress(completedPerClass: readonly number[]): SchoolProg
   };
 }
 
+/** Masukan peringkat: satu baris per sekolah (agregat, tanpa data pribadi). */
+export interface RankingInput {
+  schoolName: string;
+  lessonsPerClass: readonly number[];
+  classCount: number;
+  studentCount: number;
+  isOwn: boolean;
+}
+
+export interface RankedSchool {
+  /** Peringkat kompetisi standar: nilai sama → peringkat sama (1, 2, 2, 4). */
+  rank: number;
+  schoolName: string;
+  covered: number;
+  target: number;
+  percent: number;
+  classCount: number;
+  studentCount: number;
+  isOwn: boolean;
+}
+
+/**
+ * Peringkat sekolah: pelajaran tuntas (3 kelas terbaik) ↓, lalu jumlah kelas ↓,
+ * lalu jumlah siswa ↓. Sekolah uji coba dikeluarkan. Nama sekolah hanya untuk
+ * urutan tampilan bila seri (tidak memengaruhi nomor peringkat).
+ */
+export function rankSchools(rows: readonly RankingInput[]): RankedSchool[] {
+  const scored = rows
+    .filter((r) => !isTestSchool(r.schoolName))
+    .map((r) => {
+      const p = schoolProgress(r.lessonsPerClass);
+      return {
+        schoolName: r.schoolName,
+        covered: p.covered,
+        target: p.target,
+        percent: p.percent,
+        classCount: Math.max(0, Math.floor(r.classCount) || 0),
+        studentCount: Math.max(0, Math.floor(r.studentCount) || 0),
+        isOwn: r.isOwn,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.covered - a.covered ||
+        b.classCount - a.classCount ||
+        b.studentCount - a.studentCount ||
+        a.schoolName.localeCompare(b.schoolName, 'id'),
+    );
+
+  const ranked: RankedSchool[] = [];
+  scored.forEach((row, index) => {
+    const prev = scored[index - 1];
+    const prevRank = ranked[index - 1]?.rank;
+    const tied =
+      prev !== undefined &&
+      prevRank !== undefined &&
+      prev.covered === row.covered &&
+      prev.classCount === row.classCount &&
+      prev.studentCount === row.studentCount;
+    ranked.push({ ...row, rank: tied ? prevRank : index + 1 });
+  });
+  return ranked;
+}
+
 /** Persentase aman (0 bila penyebut 0), dibulatkan. */
 export function ratioPercent(part: number, whole: number): number | null {
   if (!whole) return null;
