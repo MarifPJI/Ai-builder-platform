@@ -51,3 +51,27 @@ export function toWibDatetimeLocal(d: Date): string {
   const wib = new Date(d.getTime() + WIB_OFFSET_MINUTES * 60 * 1000);
   return wib.toISOString().slice(0, 16);
 }
+
+/**
+ * Mengubah `Date` (instant UTC) menjadi tanggal kalender WIB `"YYYY-MM-DD"`.
+ * Deterministik (tidak bergantung zona waktu mesin).
+ */
+export function toWibDateKey(d: Date): string {
+  const wib = new Date(d.getTime() + WIB_OFFSET_MINUTES * 60 * 1000);
+  return wib.toISOString().slice(0, 10);
+}
+
+/** Memeriksa apakah dua instant jatuh pada tanggal kalender WIB yang sama. */
+export function isSameWibDay(a: Date, b: Date): boolean {
+  return toWibDateKey(a) === toWibDateKey(b);
+}
+
+/** Memformat jam WIB singkat `"HH.mm WIB"` dari instant `Date` atau string ISO. */
+export function formatWibTime(input: Date | string): string {
+  const d = typeof input === 'string' ? new Date(input) : input;
+  if (Number.isNaN(d.getTime())) return '';
+  const wib = new Date(d.getTime() + WIB_OFFSET_MINUTES * 60 * 1000);
+  const hh = String(wib.getUTCHours()).padStart(2, '0');
+  const mm = String(wib.getUTCMinutes()).padStart(2, '0');
+  return `${hh}.${mm} WIB`;
+}

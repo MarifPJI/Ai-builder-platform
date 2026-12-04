@@ -66,6 +66,8 @@ export interface SessionRecap {
   alfa: number;
   totalSiswa: number;
   hasJournal: boolean;
+  /** True bila sesi masih berada di hari yang sama (WIB) sehingga Guru boleh edit. */
+  canEditToday: boolean;
 }
 
 /** Menjadwalkan Sesi (R6.1). Validasi kepemilikan kelas + Materi published. */
@@ -214,7 +216,13 @@ export async function listSessionRecap(claims: SessionClaims): Promise<SessionRe
               (SELECT count(*) FROM class_students cs
                 WHERE cs.class_id = s.class_id AND cs.school_id = s.school_id) AS total_siswa,
               EXISTS(SELECT 1 FROM session_journals j
-                      WHERE j.session_id = s.id AND j.school_id = s.school_id) AS has_journal
+                      WHERE j.session_id = s.id AND j.school_id = s.school_id) AS has_journal,
+              (
+                (s.scheduled_at AT TIME ZONE 'Asia/Jakarta')::date
+                  = (now() AT TIME ZONE 'Asia/Jakarta')::date
+                OR (min(a.created_at) AT TIME ZONE 'Asia/Jakarta')::date
+                  = (now() AT TIME ZONE 'Asia/Jakarta')::date
+              ) AS can_edit_today
          FROM class_sessions s
          JOIN classes c ON c.id = s.class_id
          JOIN session_attendance a ON a.session_id = s.id AND a.school_id = s.school_id
@@ -234,6 +242,7 @@ export async function listSessionRecap(claims: SessionClaims): Promise<SessionRe
       alfa: Number(r.alfa),
       totalSiswa: Number(r.total_siswa),
       hasJournal: r.has_journal as boolean,
+      canEditToday: Boolean(r.can_edit_today),
     }));
   });
 }

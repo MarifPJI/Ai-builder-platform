@@ -1,10 +1,15 @@
 'use server';
 
+import { revalidatePath } from 'next/cache';
+
 import { requireSession } from '@/lib/auth/guard';
 import {
   AttendanceError,
   type AttendanceEntry,
+  type PresignedTeacherPhoto,
   confirmSessionPhoto,
+  deleteSessionPhoto,
+  presignTeacherSessionPhotos,
   requestSessionPhotoUpload,
   saveAttendance,
   saveJournal,
@@ -19,6 +24,19 @@ import { journalNotesSchema } from '@/lib/validation/attendance';
 export interface SaveResult {
   status: 'ok' | 'error';
   message?: string;
+  /** Timestamp ISO waktu simpan dari server (untuk label "Tersimpan · HH.mm WIB"). */
+  savedAt?: string;
+}
+
+export type PhotoUploadRequestResult =
+  | { status: 'ok'; upload: PresignPutResult }
+  | { status: 'error'; message: string };
+
+export interface PhotoConfirmResult {
+  status: 'ok' | 'error';
+  message?: string;
+  /** Foto tersimpan lengkap dengan presigned GET URL untuk langsung ditampilkan. */
+  photo?: PresignedTeacherPhoto;
 }
 
 /**
@@ -32,6 +50,13 @@ export async function saveAttendanceAndJournalAction(
 ): Promise<SaveResult> {
   const claims = await requireSession({ requireRole: 'teacher' });
 
+  if (entries.length === 0) {
+    return {
+      status: 'error',
+      message: 'Tandai status kehadiran minimal satu siswa sebelum menyimpan.',
+    };
+  }
+
   const trimmed = notes && notes.trim() !== '' ? notes : null;
   const parsedNotes = journalNotesSchema.safeParse(trimmed);
   if (!parsedNotes.success) {
@@ -44,9 +69,16 @@ export async function saveAttendanceAndJournalAction(
   try {
     await saveAttendance(claims, sessionId, entries);
     await saveJournal(claims, sessionId, parsedNotes.data);
-    return { status: 'ok', message: 'Presensi & jurnal berhasil disimpan.' };
+    revalidatePath('/teacher/presensi');
+    revalidatePath('/teacher');
+    return {
+      status: 'ok',
+      message: 'Presensi & jurnal berhasil disimpan.',
+      savedAt: new Date().toISOString(),
+    };
   } catch (err) {
     if (err instanceof AttendanceError) return { status: 'error', message: err.message };
+    console.error('[teacher-presensi] saveAttendanceAndJournalAction failed:', err);
     return { status: 'error', message: 'Gagal menyimpan presensi & jurnal. Silakan coba lagi.' };
   }
 }
@@ -55,23 +87,50 @@ export async function saveAttendanceAndJournalAction(
 export async function requestSessionPhotoUploadAction(
   sessionId: string,
   contentType: ImageContentType,
-): Promise<PresignPutResult> {
+): Promise<PhotoUploadRequestResult> {
   const claims = await requireSession({ requireRole: 'teacher' });
-  return requestSessionPhotoUpload(claims, sessionId, contentType);
+  try {
+    const upload = await requestSessionPhotoUpload(claims, sessionId, contentType);
+    return { status: 'ok', upload };
+  } catch (err) {
+    if (err instanceof AttendanceError) return { status: 'error', message: err.message };
+    console.error('[teacher-presensi] requestSessionPhotoUploadAction failed:', err);
+    return { status: 'error', message: 'Gagal menyiapkan unggah foto. Silakan coba lagi.' };
+  }
 }
 
-/** Catat foto sesi setelah unggah S3 sukses. */
+/** Catat foto sesi setelah unggah S3 sukses dan kembalikan URL pratinjau. */
 export async function confirmSessionPhotoAction(
   sessionId: string,
   bucket: string,
   s3Key: string,
+): Promise<PhotoConfirmResult> {
+  const claims = await requireSession({ requireRole: 'teacher' });
+  try {
+    const saved = await confirmSessionPhoto(claims, sessionId, bucket, s3Key);
+    const [photo] = await presignTeacherSessionPhotos([saved]);
+    revalidatePath('/teacher/presensi');
+    return { status: 'ok', message: 'Foto dokumentasi tersimpan.', photo };
+  } catch (err) {
+    if (err instanceof AttendanceError) return { status: 'error', message: err.message };
+    console.error('[teacher-presensi] confirmSessionPhotoAction failed:', err);
+    return { status: 'error', message: 'Gagal menyimpan foto. Silakan coba lagi.' };
+  }
+}
+
+/** Hapus satu foto dokumentasi sesi milik Guru (hanya pada hari yang sama WIB). */
+export async function deleteSessionPhotoAction(
+  sessionId: string,
+  photoId: string,
 ): Promise<SaveResult> {
   const claims = await requireSession({ requireRole: 'teacher' });
   try {
-    await confirmSessionPhoto(claims, sessionId, bucket, s3Key);
-    return { status: 'ok', message: 'Foto dokumentasi tersimpan.' };
+    await deleteSessionPhoto(claims, sessionId, photoId);
+    revalidatePath('/teacher/presensi');
+    return { status: 'ok', message: 'Foto dokumentasi dihapus.' };
   } catch (err) {
     if (err instanceof AttendanceError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal menyimpan foto. Silakan coba lagi.' };
+    console.error('[teacher-presensi] deleteSessionPhotoAction failed:', err);
+    return { status: 'error', message: 'Gagal menghapus foto. Silakan coba lagi.' };
   }
 }

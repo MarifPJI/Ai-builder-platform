@@ -178,6 +178,7 @@ export function PresensiOverview({
                   <TH>Alfa</TH>
                   <TH>Total Siswa</TH>
                   <TH>Jurnal</TH>
+                  <TH className="text-right">Aksi</TH>
                 </TR>
               </THead>
               <TBody>
@@ -193,6 +194,23 @@ export function PresensiOverview({
                     <TD>{r.totalSiswa}</TD>
                     <TD className={r.hasJournal ? 'text-hadir' : 'text-muted'}>
                       {r.hasJournal ? 'Ada' : '—'}
+                    </TD>
+                    <TD className="text-right">
+                      {r.canEditToday ? (
+                        <a
+                          href={sessionHref(r.id)}
+                          className="inline-flex rounded-full border border-primary px-3.5 py-1.5 text-xs font-medium text-primary hover:bg-primary-soft focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
+                        >
+                          Edit Presensi
+                        </a>
+                      ) : (
+                        <a
+                          href={sessionHref(r.id)}
+                          className="inline-flex rounded-full border border-line px-3.5 py-1.5 text-xs text-muted hover:bg-soft hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
+                        >
+                          Lihat
+                        </a>
+                      )}
                     </TD>
                   </TR>
                 ))}

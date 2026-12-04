@@ -2,15 +2,22 @@
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 
+import { Badge } from '@/components/ui/Badge';
 import { Card, CardBody, CardHead } from '@/components/ui/Card';
-import { Toast } from '@/components/ui/Toast';
+import { FloatingToast, Toast } from '@/components/ui/Toast';
+import type { PresignedTeacherPhoto } from '@/lib/domain/attendance-service';
+import { formatWibTime } from '@/lib/time/wib';
 
-import { confirmSessionPhotoAction, requestSessionPhotoUploadAction } from './actions';
+import {
+  confirmSessionPhotoAction,
+  deleteSessionPhotoAction,
+  requestSessionPhotoUploadAction,
+} from './actions';
 
 type FacingMode = 'environment' | 'user';
 
 const NO_CAMERA_MSG =
-  'Kamera tidak tersedia atau izin ditolak. Periksa izin kamera browser lalu coba lagi.';
+  'Kamera tidak tersedia atau izin ditolak. Periksa izin kamera browser atau gunakan unggah dari galeri.';
 
 /* ── Seam fungsi kecil (dapat di-mock pada unit test) ───────────────────────── */
 
@@ -107,8 +114,12 @@ export async function fileToJpeg(file: File, canvas: HTMLCanvasElement): Promise
 export async function uploadCapture(
   sessionId: string,
   blob: Blob,
-): Promise<{ ok: boolean; message?: string }> {
-  const put = await requestSessionPhotoUploadAction(sessionId, 'image/jpeg');
+): Promise<{ ok: boolean; message?: string; photo?: PresignedTeacherPhoto }> {
+  const req = await requestSessionPhotoUploadAction(sessionId, 'image/jpeg');
+  if (req.status !== 'ok') {
+    return { ok: false, message: req.message };
+  }
+  const put = req.upload;
   const res = await fetch(put.url, {
     method: 'PUT',
     headers: { 'Content-Type': 'image/jpeg' },
@@ -118,42 +129,102 @@ export async function uploadCapture(
     return { ok: false, message: 'Gagal mengunggah foto. Coba ambil ulang.' };
   }
   const confirmed = await confirmSessionPhotoAction(sessionId, put.bucket, put.s3Key);
-  return { ok: confirmed.status === 'ok', message: confirmed.message };
+  return {
+    ok: confirmed.status === 'ok',
+    message: confirmed.message,
+    photo: confirmed.photo,
+  };
 }
 
 /* ── Komponen ───────────────────────────────────────────────────────────────── */
 
 /**
- * CameraCapture (T06B, 'use client') — dua cara menambah foto dokumentasi:
- *  1. LIVE CAMERA (getUserMedia): selektor "Kamera Belakang"/"Kamera Depan",
- *     "Ambil Foto" → canvas → JPEG → presign PUT → confirm.
- *  2. "Unggah dari Galeri/Dokumen": pilih berkas gambar → dikonversi ke JPEG
- *     di browser → pratinjau → "Unggah Foto Ini" (alur unggah yang sama).
- * Stream dihentikan saat unmount & saat ganti kamera. Bila kamera tidak
- * tersedia, unggah dari galeri tetap bisa dipakai.
+ * CameraCapture (T06B, 'use client') — pengelolaan foto dokumentasi sesi:
+ *  - Menampilkan thumbnail foto yang sudah terunggah beserta jumlah & tombol
+ *    Hapus (khusus hari yang sama WIB) agar guru bisa hapus lalu ambil/unggah ulang.
+ *  - Kamera dibuka sesuai permintaan ("Buka Kamera") agar tidak aktif otomatis.
+ *  - Baik kamera langsung maupun galeri memakai tahap Pratinjau → "Unggah Foto Ini"
+ *    atau "Ambil Ulang" / "Batal" sebelum mengirim ke penyimpanan.
  */
-export function CameraCapture({ sessionId }: { sessionId: string }) {
+export function CameraCapture({
+  sessionId,
+  initialPhotos = [],
+  canEdit = true,
+}: {
+  sessionId: string;
+  initialPhotos?: PresignedTeacherPhoto[];
+  canEdit?: boolean;
+}) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const [photos, setPhotos] = useState<PresignedTeacherPhoto[]>(initialPhotos);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const [facingMode, setFacingMode] = useState<FacingMode>('environment');
   const [cameraReady, setCameraReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; message: string } | null>(
     null,
   );
-  /** Foto dari galeri yang sudah dikonversi dan menunggu konfirmasi unggah. */
-  const [picked, setPicked] = useState<{ blob: Blob; previewUrl: string; name: string } | null>(
-    null,
-  );
+  /** Foto dari kamera atau galeri yang siap dikonfirmasi sebelum diunggah. */
+  const [picked, setPicked] = useState<{
+    blob: Blob;
+    previewUrl: string;
+    name: string;
+    source: 'camera' | 'file';
+  } | null>(null);
+
+  const dismissNotice = useCallback(() => setNotice(null), []);
 
   // Lepas object URL pratinjau saat diganti/unmount.
   useEffect(() => {
     if (!picked) return;
     return () => URL.revokeObjectURL(picked.previewUrl);
   }, [picked]);
+
+  const stopCamera = useCallback(() => {
+    stopStream(streamRef.current);
+    streamRef.current = null;
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraReady(false);
+  }, []);
+
+  const begin = useCallback(
+    async (mode: FacingMode) => {
+      stopCamera();
+      try {
+        const stream = await startStream(mode);
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => undefined);
+        }
+        setCameraReady(true);
+      } catch {
+        setCameraReady(false);
+        setCameraOpen(false);
+        setNotice({ tone: 'error', message: NO_CAMERA_MSG });
+      }
+    },
+    [stopCamera],
+  );
+
+  // Hanya aktifkan stream saat kamera dibuka dan tidak sedang menampilkan pratinjau.
+  useEffect(() => {
+    if (!cameraOpen || picked || !canEdit) {
+      stopCamera();
+      return;
+    }
+    void begin(facingMode);
+    return () => {
+      stopCamera();
+    };
+  }, [begin, cameraOpen, canEdit, facingMode, picked, stopCamera]);
 
   async function onFileChosen(event: ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0];
@@ -177,7 +248,13 @@ export function CameraCapture({ sessionId }: { sessionId: string }) {
         setNotice({ tone: 'error', message: 'Foto tidak dapat dibaca. Coba foto lain.' });
         return;
       }
-      setPicked({ blob, previewUrl: URL.createObjectURL(blob), name: file.name });
+      setCameraOpen(false);
+      setPicked({
+        blob,
+        previewUrl: URL.createObjectURL(blob),
+        name: file.name,
+        source: 'file',
+      });
       setNotice(null);
     } catch {
       setNotice({
@@ -188,51 +265,6 @@ export function CameraCapture({ sessionId }: { sessionId: string }) {
       setBusy(false);
     }
   }
-
-  async function onUploadPicked() {
-    if (!picked) return;
-    setBusy(true);
-    try {
-      const result = await uploadCapture(sessionId, picked.blob);
-      if (result.ok) {
-        setPicked(null);
-        setNotice({ tone: 'success', message: result.message ?? 'Foto dokumentasi tersimpan.' });
-      } else {
-        setNotice({ tone: 'error', message: result.message ?? 'Gagal mengunggah foto. Coba lagi.' });
-      }
-    } catch {
-      setNotice({ tone: 'error', message: 'Gagal mengunggah foto. Coba lagi.' });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const begin = useCallback(async (mode: FacingMode) => {
-    stopStream(streamRef.current);
-    streamRef.current = null;
-    setCameraReady(false);
-    try {
-      const stream = await startStream(mode);
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => undefined);
-      }
-      setCameraReady(true);
-      setNotice(null);
-    } catch {
-      setCameraReady(false);
-      setNotice({ tone: 'error', message: NO_CAMERA_MSG });
-    }
-  }, []);
-
-  useEffect(() => {
-    void begin(facingMode);
-    return () => {
-      stopStream(streamRef.current);
-      streamRef.current = null;
-    };
-  }, [begin, facingMode]);
 
   async function onCapture() {
     const video = videoRef.current;
@@ -245,126 +277,290 @@ export function CameraCapture({ sessionId }: { sessionId: string }) {
         setNotice({ tone: 'error', message: 'Gagal mengambil foto. Coba lagi.' });
         return;
       }
-      const result = await uploadCapture(sessionId, blob);
-      setNotice(
-        result.ok
-          ? { tone: 'success', message: result.message ?? 'Foto dokumentasi tersimpan.' }
-          : { tone: 'error', message: result.message ?? 'Gagal mengunggah foto. Coba ambil ulang.' },
-      );
+      setPicked({
+        blob,
+        previewUrl: URL.createObjectURL(blob),
+        name: 'Tangkapan kamera',
+        source: 'camera',
+      });
+      setNotice(null);
     } finally {
       setBusy(false);
     }
   }
 
+  async function onUploadPicked() {
+    if (!picked) return;
+    setBusy(true);
+    try {
+      const result = await uploadCapture(sessionId, picked.blob);
+      if (result.ok) {
+        if (result.photo) {
+          setPhotos((prev) => [result.photo!, ...prev]);
+        }
+        setPicked(null);
+        setCameraOpen(false);
+        setNotice({ tone: 'success', message: result.message ?? 'Foto dokumentasi tersimpan.' });
+      } else {
+        setNotice({
+          tone: 'error',
+          message: result.message ?? 'Gagal mengunggah foto. Coba lagi.',
+        });
+      }
+    } catch {
+      setNotice({ tone: 'error', message: 'Gagal mengunggah foto. Coba lagi.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function onCancelPicked() {
+    const fromCamera = picked?.source === 'camera';
+    setPicked(null);
+    if (fromCamera && canEdit) {
+      setCameraOpen(true);
+    }
+  }
+
+  async function onDeletePhoto(photoId: string) {
+    if (!canEdit) return;
+    const ok = window.confirm(
+      'Hapus foto dokumentasi ini? Anda bisa mengambil atau mengunggah foto pengganti setelahnya.',
+    );
+    if (!ok) return;
+
+    setDeletingId(photoId);
+    try {
+      const res = await deleteSessionPhotoAction(sessionId, photoId);
+      if (res.status === 'ok') {
+        setPhotos((prev) => prev.filter((p) => p.id !== photoId));
+        setNotice({ tone: 'success', message: res.message ?? 'Foto dokumentasi dihapus.' });
+      } else {
+        setNotice({ tone: 'error', message: res.message ?? 'Gagal menghapus foto.' });
+      }
+    } catch {
+      setNotice({ tone: 'error', message: 'Gagal menghapus foto. Coba lagi.' });
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  const countBadge =
+    photos.length > 0 ? (
+      <Badge tone="hadir">{photos.length} tersimpan</Badge>
+    ) : (
+      <Badge tone="neutral">Belum ada foto</Badge>
+    );
+
   return (
-    <Card>
-      <CardHead title="Foto Dokumentasi" />
-      <CardBody className="space-y-3">
-        {notice ? <Toast tone={notice.tone} message={notice.message} /> : null}
+    <>
+      {notice ? (
+        <FloatingToast
+          tone={notice.tone}
+          message={notice.message}
+          onDismiss={dismissNotice}
+        />
+      ) : null}
 
-        <div className="inline-flex rounded-full border border-line p-1 text-sm">
-          <button
-            type="button"
-            aria-pressed={facingMode === 'environment'}
-            onClick={() => setFacingMode('environment')}
-            className={
-              facingMode === 'environment'
-                ? 'rounded-full bg-primary-soft px-3 py-1 font-medium text-primary'
-                : 'rounded-full px-3 py-1 text-muted hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-teal'
-            }
-          >
-            Kamera Belakang
-          </button>
-          <button
-            type="button"
-            aria-pressed={facingMode === 'user'}
-            onClick={() => setFacingMode('user')}
-            className={
-              facingMode === 'user'
-                ? 'rounded-full bg-primary-soft px-3 py-1 font-medium text-primary'
-                : 'rounded-full px-3 py-1 text-muted hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-teal'
-            }
-          >
-            Kamera Depan
-          </button>
-        </div>
-
-        <div className="relative overflow-hidden rounded-xl border border-line bg-black/5">
-          <video
-            ref={videoRef}
-            playsInline
-            muted
-            className={`aspect-video w-full bg-black object-cover ${picked ? 'invisible' : ''}`}
-          />
-          {picked ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={picked.previewUrl}
-              alt={`Pratinjau foto: ${picked.name}`}
-              className="absolute inset-0 h-full w-full bg-black object-contain"
-            />
+      <Card>
+        <CardHead title="Foto Dokumentasi" action={countBadge} />
+        <CardBody className="space-y-4">
+          {notice?.tone === 'error' ? (
+            <Toast tone="error" message={notice.message} onDismiss={dismissNotice} />
           ) : null}
-        </div>
-        <canvas ref={canvasRef} className="hidden" />
 
-        {picked ? (
-          <div className="grid gap-2 sm:grid-cols-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onUploadPicked}
-              className="w-full rounded-full bg-primary px-5 py-2 text-sm font-medium text-white hover:bg-primary-hover disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
-            >
-              {busy ? 'Mengunggah…' : 'Unggah Foto Ini'}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setPicked(null)}
-              className="w-full rounded-full border border-line px-5 py-2 text-sm font-medium text-ink hover:bg-soft disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
-            >
-              Batal
-            </button>
-          </div>
-        ) : (
-          <>
-            <button
-              type="button"
-              disabled={!cameraReady || busy}
-              onClick={onCapture}
-              className="w-full rounded-full bg-primary px-5 py-2 text-sm font-medium text-white hover:bg-primary-hover disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
-            >
-              {busy ? 'Memproses…' : 'Ambil Foto'}
-            </button>
+          <canvas ref={canvasRef} className="hidden" />
 
-            <div className="flex items-center gap-3 text-xs text-muted" aria-hidden="true">
-              <span className="h-px flex-1 bg-line" />
-              atau
-              <span className="h-px flex-1 bg-line" />
+          {/* Daftar foto yang sudah terunggah untuk sesi ini */}
+          {photos.length > 0 ? (
+            <div className="space-y-2">
+              <p className="text-xs font-medium text-muted">Foto Terunggah</p>
+              <div className="grid grid-cols-2 gap-2">
+                {photos.map((photo) => {
+                  const isDeleting = deletingId === photo.id;
+                  const timeLabel = formatWibTime(photo.createdAt);
+                  return (
+                    <div
+                      key={photo.id}
+                      className="overflow-hidden rounded-xl border border-line bg-soft"
+                    >
+                      <a
+                        href={photo.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Buka ukuran penuh"
+                        className="block"
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={photo.url}
+                          alt="Foto dokumentasi sesi"
+                          className="aspect-video w-full object-cover transition hover:opacity-90"
+                        />
+                      </a>
+                      <div className="flex items-center justify-between gap-1 px-2 py-1.5">
+                        <span className="truncate text-[11px] text-muted">
+                          {timeLabel || 'Tersimpan'}
+                        </span>
+                        {canEdit ? (
+                          <button
+                            type="button"
+                            disabled={isDeleting || busy}
+                            onClick={() => onDeletePhoto(photo.id)}
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium text-alfa hover:bg-alfa-soft disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
+                          >
+                            {isDeleting ? 'Menghapus…' : 'Hapus'}
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
+          ) : !canEdit ? (
+            <p className="text-sm text-muted">Belum ada foto dokumentasi pada sesi ini.</p>
+          ) : null}
 
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={onFileChosen}
-              aria-label="Pilih foto dari galeri atau dokumen"
-            />
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => fileInputRef.current?.click()}
-              className="w-full rounded-full border border-primary px-5 py-2 text-sm font-medium text-primary hover:bg-primary-soft disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
-            >
-              Unggah dari Galeri / Dokumen
-            </button>
-            <p className="text-center text-xs text-muted">
-              JPG, PNG, atau WebP, maksimal 20 MB. Foto diperkecil otomatis sebelum diunggah.
+          {!canEdit ? (
+            <p className="text-xs text-muted">
+              Dokumentasi terkunci karena sudah melewati hari yang sama (WIB).
             </p>
-          </>
-        )}
-      </CardBody>
-    </Card>
+          ) : picked ? (
+            <div className="space-y-3">
+              <div className="overflow-hidden rounded-xl border border-line bg-black">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={picked.previewUrl}
+                  alt={`Pratinjau foto: ${picked.name}`}
+                  className="aspect-video w-full object-contain"
+                />
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onUploadPicked}
+                  className="w-full rounded-full bg-primary px-4 py-2 text-sm font-medium text-white hover:bg-primary-hover disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
+                >
+                  {busy ? 'Mengunggah…' : '✓ Unggah Foto Ini'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onCancelPicked}
+                  className="w-full rounded-full border border-line px-4 py-2 text-sm font-medium text-ink hover:bg-soft disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
+                >
+                  {picked.source === 'camera' ? 'Ambil Ulang' : 'Batal'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {cameraOpen ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-full border border-line p-1 text-xs">
+                      <button
+                        type="button"
+                        aria-pressed={facingMode === 'environment'}
+                        onClick={() => setFacingMode('environment')}
+                        className={
+                          facingMode === 'environment'
+                            ? 'rounded-full bg-primary-soft px-3 py-1 font-medium text-primary'
+                            : 'rounded-full px-3 py-1 text-muted hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-teal'
+                        }
+                      >
+                        Belakang
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={facingMode === 'user'}
+                        onClick={() => setFacingMode('user')}
+                        className={
+                          facingMode === 'user'
+                            ? 'rounded-full bg-primary-soft px-3 py-1 font-medium text-primary'
+                            : 'rounded-full px-3 py-1 text-muted hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-teal'
+                        }
+                      >
+                        Depan
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCameraOpen(false)}
+                      className="rounded-full border border-line px-3 py-1 text-xs text-muted hover:bg-soft hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
+                    >
+                      Tutup Kamera
+                    </button>
+                  </div>
+
+                  <div className="relative overflow-hidden rounded-xl border border-line bg-black">
+                    <video
+                      ref={videoRef}
+                      playsInline
+                      muted
+                      className="aspect-video w-full object-cover"
+                    />
+                    {!cameraReady ? (
+                      <div className="absolute inset-0 flex items-center justify-center bg-black/60 text-xs text-white">
+                        Menyiapkan kamera…
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!cameraReady || busy}
+                    onClick={onCapture}
+                    className="w-full rounded-full bg-primary px-5 py-2 text-sm font-medium text-white hover:bg-primary-hover disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
+                  >
+                    {busy ? 'Memproses…' : 'Ambil Foto'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setNotice(null);
+                    setCameraOpen(true);
+                  }}
+                  className="w-full rounded-full bg-primary px-5 py-2 text-sm font-medium text-white hover:bg-primary-hover disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
+                >
+                  {photos.length > 0 ? 'Buka Kamera (Tambah Foto)' : 'Buka Kamera'}
+                </button>
+              )}
+
+              <div className="flex items-center gap-3 text-xs text-muted" aria-hidden="true">
+                <span className="h-px flex-1 bg-line" />
+                atau
+                <span className="h-px flex-1 bg-line" />
+              </div>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={onFileChosen}
+                aria-label="Pilih foto dari galeri atau dokumen"
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => fileInputRef.current?.click()}
+                className="w-full rounded-full border border-primary px-5 py-2 text-sm font-medium text-primary hover:bg-primary-soft disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal"
+              >
+                Unggah dari Galeri / Dokumen
+              </button>
+              <p className="text-center text-xs text-muted">
+                JPG, PNG, atau WebP, maksimal 20 MB. Foto diperkecil otomatis sebelum diunggah.
+              </p>
+            </div>
+          )}
+        </CardBody>
+      </Card>
+    </>
   );
 }
