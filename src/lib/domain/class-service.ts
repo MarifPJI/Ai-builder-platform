@@ -11,7 +11,7 @@ import 'server-only';
 
 import type { SessionClaims } from '@/lib/auth/types';
 import { withTenantTransaction } from '@/lib/db/tenant-transaction';
-import { createClassSchema, type CreateClassInput } from '@/lib/validation/class';
+import { classNameSchema, createClassSchema, type CreateClassInput } from '@/lib/validation/class';
 
 import { teacherSchoolId } from './tenant-scope';
 
@@ -95,5 +95,49 @@ export async function listStudents(
       nis: r.nis as string,
       fullName: r.full_name as string,
     }));
+  });
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Mengubah nama sebuah Kelas milik sekolah Guru (RLS + filter school_id). */
+export async function renameClass(
+  claims: SessionClaims,
+  classId: string,
+  name: string,
+): Promise<void> {
+  if (!UUID_RE.test(classId)) {
+    throw new ClassError('Kelas tidak valid.');
+  }
+  const validName = classNameSchema.parse(name);
+  const schoolId = teacherSchoolId(claims);
+  await withTenantTransaction(claims, async (tx) => {
+    const res = await tx.query(
+      `UPDATE classes SET name = $2 WHERE id = $1 AND school_id = $3`,
+      [classId, validName, schoolId],
+    );
+    if (res.rowCount === 0) {
+      throw new ClassError('Kelas tidak ditemukan atau tidak berwenang.');
+    }
+  });
+}
+
+/**
+ * Menghapus sebuah Kelas milik sekolah Guru. FK `ON DELETE CASCADE` ikut
+ * menghapus daftar siswa dan sesi/presensi kelas tersebut.
+ */
+export async function deleteClass(claims: SessionClaims, classId: string): Promise<void> {
+  if (!UUID_RE.test(classId)) {
+    throw new ClassError('Kelas tidak valid.');
+  }
+  const schoolId = teacherSchoolId(claims);
+  await withTenantTransaction(claims, async (tx) => {
+    const res = await tx.query(`DELETE FROM classes WHERE id = $1 AND school_id = $2`, [
+      classId,
+      schoolId,
+    ]);
+    if (res.rowCount === 0) {
+      throw new ClassError('Kelas tidak ditemukan atau tidak berwenang.');
+    }
   });
 }

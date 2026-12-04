@@ -15,13 +15,16 @@ import { schoolIdSchema } from './school';
 export const CLASS_NAME_MAX = 120;
 export const SESSION_NAME_MAX = 160;
 
+/** Skema nama kelas (dipakai saat buat maupun ubah nama kelas). */
+export const classNameSchema = z
+  .string({ required_error: 'Nama kelas wajib diisi.' })
+  .trim()
+  .min(1, { message: 'Nama kelas wajib diisi.' })
+  .max(CLASS_NAME_MAX, { message: `Nama kelas maksimum ${CLASS_NAME_MAX} karakter.` });
+
 /** Skema pembuatan Kelas (R4.2). `materialId` opsional (Materi published). */
 export const createClassSchema = z.object({
-  name: z
-    .string({ required_error: 'Nama kelas wajib diisi.' })
-    .trim()
-    .min(1, { message: 'Nama kelas wajib diisi.' })
-    .max(CLASS_NAME_MAX, { message: `Nama kelas maksimum ${CLASS_NAME_MAX} karakter.` }),
+  name: classNameSchema,
   gradeLevel: z.string().trim().max(50).optional(),
   materialId: z.string().uuid({ message: 'Materi tidak valid.' }).optional(),
 });

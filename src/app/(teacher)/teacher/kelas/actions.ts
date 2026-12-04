@@ -1,12 +1,15 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
+import { ZodError } from 'zod';
 
 import { requireSession } from '@/lib/auth/guard';
 import {
   ClassError,
   createClass,
+  deleteClass,
   listStudents,
+  renameClass,
   type ClassStudent,
 } from '@/lib/domain/class-service';
 import {
@@ -19,12 +22,13 @@ import {
 /**
  * Server Actions Kelas (T02). Semua diawali
  * requireSession({ requireRole: 'teacher' }), lalu memanggil service, dan
- * ditutup revalidatePath. Mengikuti pola KaryaFormState dari karya/actions.ts.
- * Penjadwalan sesi dipindah ke src/app/(teacher)/teacher/sesi/actions.ts.
+ * ditutup revalidatePath. Penjadwalan sesi berada di /teacher/sesi/actions.ts.
  */
 export interface TeacherFormState {
   status: 'idle' | 'ok' | 'error';
   message?: string;
+  /** Diisi saat `createClassAction` sukses agar UI bisa langsung memilih kelas baru. */
+  createdClassId?: string;
 }
 
 /** State khusus impor roster: membawa ringkasan untuk ditampilkan. */
@@ -32,7 +36,23 @@ export interface RosterFormState extends TeacherFormState {
   summary?: RosterSummary;
 }
 
-const OK: (message: string) => TeacherFormState = (message) => ({ status: 'ok', message });
+function revalidateTeacherViews() {
+  revalidatePath('/teacher/kelas');
+  revalidatePath('/teacher/sesi');
+  revalidatePath('/teacher/presensi');
+  revalidatePath('/teacher');
+}
+
+function toTeacherError(action: string, err: unknown, fallback: string): TeacherFormState {
+  if (err instanceof ClassError || err instanceof RosterError) {
+    return { status: 'error', message: err.message };
+  }
+  if (err instanceof ZodError) {
+    return { status: 'error', message: err.issues[0]?.message ?? fallback };
+  }
+  console.error(`[teacher-kelas] ${action} failed:`, err);
+  return { status: 'error', message: fallback };
+}
 
 export async function createClassAction(
   _prev: TeacherFormState,
@@ -44,17 +64,49 @@ export async function createClassAction(
   const materialId = String(formData.get('materialId') ?? '').trim();
 
   try {
-    await createClass(claims, {
+    const createdClassId = await createClass(claims, {
       name,
       gradeLevel: gradeLevel || undefined,
       materialId: materialId || undefined,
     });
-    revalidatePath('/teacher/kelas');
-    revalidatePath('/teacher');
-    return OK('Kelas berhasil dibuat.');
+    revalidateTeacherViews();
+    return { status: 'ok', message: `Kelas "${name}" berhasil dibuat.`, createdClassId };
   } catch (err) {
-    if (err instanceof ClassError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal membuat kelas. Silakan coba lagi.' };
+    return toTeacherError('createClassAction', err, 'Gagal membuat kelas. Silakan coba lagi.');
+  }
+}
+
+export async function renameClassAction(
+  classId: string,
+  name: string,
+): Promise<TeacherFormState> {
+  const claims = await requireSession({ requireRole: 'teacher' });
+  const cid = classId.trim();
+  const nextName = name.trim();
+  if (!cid) {
+    return { status: 'error', message: 'Pilih kelas terlebih dahulu.' };
+  }
+  try {
+    await renameClass(claims, cid, nextName);
+    revalidateTeacherViews();
+    return { status: 'ok', message: `Nama kelas diubah menjadi "${nextName}".` };
+  } catch (err) {
+    return toTeacherError('renameClassAction', err, 'Gagal mengubah nama kelas. Silakan coba lagi.');
+  }
+}
+
+export async function deleteClassAction(classId: string): Promise<TeacherFormState> {
+  const claims = await requireSession({ requireRole: 'teacher' });
+  const cid = classId.trim();
+  if (!cid) {
+    return { status: 'error', message: 'Pilih kelas terlebih dahulu.' };
+  }
+  try {
+    await deleteClass(claims, cid);
+    revalidateTeacherViews();
+    return { status: 'ok', message: 'Kelas berhasil dihapus.' };
+  } catch (err) {
+    return toTeacherError('deleteClassAction', err, 'Gagal menghapus kelas. Silakan coba lagi.');
   }
 }
 
@@ -69,19 +121,30 @@ export async function importRosterAction(
   if (!classId) {
     return { status: 'error', message: 'Pilih kelas terlebih dahulu.' };
   }
+  if (!text.trim()) {
+    return { status: 'error', message: 'Tempel daftar siswa atau pilih file CSV terlebih dahulu.' };
+  }
 
   try {
     const summary = await importRoster(claims, classId, { text });
-    revalidatePath('/teacher/kelas');
-    revalidatePath('/teacher');
+    revalidateTeacherViews();
+    if (summary.total === 0) {
+      return { status: 'error', message: 'Tidak ada baris data siswa yang ditemukan.' };
+    }
     return {
       status: 'ok',
-      message: `Impor selesai: ${summary.saved} tersimpan, ${summary.rejected.length} ditolak dari ${summary.total} baris.`,
+      message:
+        summary.rejected.length === 0
+          ? `${summary.saved} siswa berhasil diimpor.`
+          : `Impor selesai: ${summary.saved} tersimpan, ${summary.rejected.length} ditolak dari ${summary.total} baris.`,
       summary,
     };
   } catch (err) {
-    if (err instanceof RosterError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal mengimpor daftar siswa. Silakan coba lagi.' };
+    return toTeacherError(
+      'importRosterAction',
+      err,
+      'Gagal mengimpor daftar siswa. Silakan coba lagi.',
+    );
   }
 }
 
@@ -100,12 +163,14 @@ export async function addStudentManualAction(
 
   try {
     await addStudentManual(claims, classId, nis, fullName);
-    revalidatePath('/teacher/kelas');
-    revalidatePath('/teacher');
-    return OK('Siswa berhasil ditambahkan.');
+    revalidateTeacherViews();
+    return { status: 'ok', message: `Siswa "${fullName}" berhasil ditambahkan.` };
   } catch (err) {
-    if (err instanceof RosterError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal menambahkan siswa. Silakan coba lagi.' };
+    return toTeacherError(
+      'addStudentManualAction',
+      err,
+      'Gagal menambahkan siswa. Silakan coba lagi.',
+    );
   }
 }
 
@@ -130,12 +195,10 @@ export async function removeStudentAction(
 
   try {
     await removeStudent(claims, cid, sid);
-    revalidatePath('/teacher/kelas');
-    revalidatePath('/teacher');
-    return OK('Siswa berhasil dihapus.');
+    revalidateTeacherViews();
+    return { status: 'ok', message: 'Siswa berhasil dihapus.' };
   } catch (err) {
-    if (err instanceof RosterError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal menghapus siswa. Silakan coba lagi.' };
+    return toTeacherError('removeStudentAction', err, 'Gagal menghapus siswa. Silakan coba lagi.');
   }
 }
 

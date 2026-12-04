@@ -53,27 +53,51 @@ export function parseStudentRow(input: RawStudentRow): StudentRowResult {
   return { valid: false, reason };
 }
 
+/** Hapus tanda kutip ganda pembungkus sel CSV (mis. `"Budi Santoso"` → `Budi Santoso`). */
+function stripCsvQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/""/g, '"').trim();
+  }
+  return trimmed;
+}
+
+/** Deteksi baris header CSV baku (mis. `NIS, Nama` atau `NIS;Nama Lengkap`). */
+function isHeaderRow(nis: string, fullName: string): boolean {
+  const n = nis.toLowerCase();
+  const f = fullName.toLowerCase();
+  return (n === 'nis' || n === 'nisn' || n === 'no induk') && f.startsWith('nama');
+}
+
 /**
  * Mem-parse teks roster `Input Sekaligus` menjadi baris mentah. Format tiap baris:
- * `NIS, Nama` (pemisah koma; Nama boleh mengandung spasi). Mendukung pemisah
- * tab juga. Baris kosong dilewati (tidak dihitung). Penomoran `line` berbasis-1
- * atas baris non-kosong.
+ * `NIS, Nama` (pemisah koma, titik koma Excel Indonesia, atau tab; Nama boleh
+ * mengandung spasi). Baris kosong dan baris header `NIS, Nama` di awal dilewati.
+ * Penomoran `line` berbasis-1 atas baris data.
  */
 export function parseRosterText(text: string): RawStudentRow[] {
   const rows: RawStudentRow[] = [];
-  for (const raw of text.split('\n')) {
+  let sawFirstLine = false;
+  for (const raw of text.replace(/^\uFEFF/, '').split('\n')) {
     const line = raw.replace(/\r$/, '').trim();
     if (line === '') {
       continue;
     }
-    // Pisah pada koma atau tab pertama → NIS, sisanya Nama.
-    const sep = line.search(/[,\t]/);
+    // Pisah pada koma, titik koma, atau tab pertama → NIS, sisanya Nama.
+    const sep = line.search(/[,;\t]/);
     if (sep === -1) {
-      rows.push({ nis: line, fullName: undefined });
+      sawFirstLine = true;
+      rows.push({ nis: stripCsvQuotes(line), fullName: undefined });
       continue;
     }
-    const nis = line.slice(0, sep).trim();
-    const fullName = line.slice(sep + 1).trim();
+    const nis = stripCsvQuotes(line.slice(0, sep));
+    const fullName = stripCsvQuotes(line.slice(sep + 1));
+    if (!sawFirstLine) {
+      sawFirstLine = true;
+      if (isHeaderRow(nis, fullName)) {
+        continue;
+      }
+    }
     rows.push({ nis, fullName });
   }
   return rows;
