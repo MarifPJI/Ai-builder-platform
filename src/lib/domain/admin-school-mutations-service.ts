@@ -76,7 +76,7 @@ export async function adminUpdateSession(
   await withTenantTransaction(claims, async (tx: PoolClient) => {
     const result = await tx.query(
       `UPDATE class_sessions
-          SET name = $2, scheduled_at = $3, updated_at = now()
+          SET name = $2, scheduled_at = $3
         WHERE id = $1`,
       [id, name, scheduledAt],
     );

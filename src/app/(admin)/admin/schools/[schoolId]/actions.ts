@@ -1,6 +1,7 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
+import { ZodError } from 'zod';
 
 import { requireSession } from '@/lib/auth/guard';
 import {
@@ -31,6 +32,13 @@ export async function deleteSessionAction(
     return { status: 'ok', message: 'Sesi berhasil dihapus.' };
   } catch (err) {
     if (err instanceof AdminMutationError) return { status: 'error', message: err.message };
+    if (err instanceof ZodError) {
+      return {
+        status: 'error',
+        message: err.issues[0]?.message ?? 'Gagal menghapus sesi. Silakan coba lagi.',
+      };
+    }
+    console.error('[admin-school-actions] deleteSessionAction failed:', err);
     return { status: 'error', message: 'Gagal menghapus sesi. Silakan coba lagi.' };
   }
 }

@@ -2,6 +2,7 @@
 
 import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
+import { ZodError } from 'zod';
 
 import { requireSession } from '@/lib/auth/guard';
 import {
@@ -40,6 +41,17 @@ function isAttendanceStatus(value: string): value is AttendanceStatus {
   return (ATTENDANCE_STATUSES as readonly string[]).includes(value);
 }
 
+function toActionError(action: string, err: unknown, fallback: string): AdminWriteState {
+  if (err instanceof AdminMutationError) {
+    return { status: 'error', message: err.message };
+  }
+  if (err instanceof ZodError) {
+    return { status: 'error', message: err.issues[0]?.message ?? fallback };
+  }
+  console.error(`[admin-school-actions] ${action} failed:`, err);
+  return { status: 'error', message: fallback };
+}
+
 export async function updateSessionAction(
   _prev: AdminWriteState,
   formData: FormData,
@@ -61,8 +73,11 @@ export async function updateSessionAction(
     revalidatePath(`/admin/schools/${schoolId}/sesi/${sessionId}`);
     return { status: 'ok', message: 'Sesi berhasil diperbarui.' };
   } catch (err) {
-    if (err instanceof AdminMutationError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal memperbarui sesi. Silakan coba lagi.' };
+    return toActionError(
+      'updateSessionAction',
+      err,
+      'Gagal memperbarui sesi. Silakan coba lagi.',
+    );
   }
 }
 
@@ -110,8 +125,11 @@ export async function saveAttendanceAction(
     revalidatePath(`/admin/schools/${schoolId}/sesi/${sessionId}`);
     return { status: 'ok', message: 'Presensi berhasil disimpan.' };
   } catch (err) {
-    if (err instanceof AdminMutationError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal menyimpan presensi. Silakan coba lagi.' };
+    return toActionError(
+      'saveAttendanceAction',
+      err,
+      'Gagal menyimpan presensi. Silakan coba lagi.',
+    );
   }
 }
 
@@ -129,8 +147,11 @@ export async function deleteAttendanceAction(
     revalidatePath(`/admin/schools/${schoolId}/sesi/${sessionId}`);
     return { status: 'ok', message: 'Presensi siswa berhasil dihapus.' };
   } catch (err) {
-    if (err instanceof AdminMutationError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal menghapus presensi. Silakan coba lagi.' };
+    return toActionError(
+      'deleteAttendanceAction',
+      err,
+      'Gagal menghapus presensi. Silakan coba lagi.',
+    );
   }
 }
 
@@ -148,8 +169,11 @@ export async function saveJournalAction(
     revalidatePath(`/admin/schools/${schoolId}/sesi/${sessionId}`);
     return { status: 'ok', message: 'Jurnal berhasil disimpan.' };
   } catch (err) {
-    if (err instanceof AdminMutationError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal menyimpan jurnal. Silakan coba lagi.' };
+    return toActionError(
+      'saveJournalAction',
+      err,
+      'Gagal menyimpan jurnal. Silakan coba lagi.',
+    );
   }
 }
 
@@ -166,8 +190,11 @@ export async function deleteJournalAction(
     revalidatePath(`/admin/schools/${schoolId}/sesi/${sessionId}`);
     return { status: 'ok', message: 'Jurnal berhasil dihapus.' };
   } catch (err) {
-    if (err instanceof AdminMutationError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal menghapus jurnal. Silakan coba lagi.' };
+    return toActionError(
+      'deleteJournalAction',
+      err,
+      'Gagal menghapus jurnal. Silakan coba lagi.',
+    );
   }
 }
 
@@ -185,7 +212,10 @@ export async function deletePhotoAction(
     revalidatePath(`/admin/schools/${schoolId}/sesi/${sessionId}`);
     return { status: 'ok', message: 'Foto berhasil dihapus.' };
   } catch (err) {
-    if (err instanceof AdminMutationError) return { status: 'error', message: err.message };
-    return { status: 'error', message: 'Gagal menghapus foto. Silakan coba lagi.' };
+    return toActionError(
+      'deletePhotoAction',
+      err,
+      'Gagal menghapus foto. Silakan coba lagi.',
+    );
   }
 }
